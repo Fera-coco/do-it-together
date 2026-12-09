@@ -105,6 +105,17 @@ const URL_LIKE = /^(https?:\/\/)?([\w-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i
 function normalizeLink(text: string) {
   return /^https?:\/\//i.test(text) ? text : `https://${text}`
 }
+const UNREACHABLE = "Couldn't reach the server — check your connection and try again."
+// A request that got no usable response at all surfaces as the browser's own wording — Safari's
+// "Load failed", Chrome's "Failed to fetch" — and supabase-js auth calls return it as an
+// AuthRetryableFetchError rather than throwing. Meaningless on screen, so translate it.
+function isNetworkError(err: any) {
+  return err instanceof TypeError || err?.name === 'AuthRetryableFetchError'
+    || /load failed|failed to fetch|networkerror|network request failed/i.test(err?.message || '')
+}
+function errorText(err: any, fallback = UNREACHABLE) {
+  return !err?.message || isNetworkError(err) ? fallback : err.message
+}
 function avatarColor(id: string) {
   let h = 0
   for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0
@@ -348,7 +359,7 @@ export default function Home() {
     } catch (err: any) {
       // A network hiccup here used to leave the splash screen up forever (mode never left
       // 'loading') with no way to recover short of a hard refresh.
-      setNotice(err?.message || 'Could not load your account — check your connection and try again.')
+      setNotice(errorText(err, 'Could not load your account — check your connection and try again.'))
       setMode('auth')
     }
   }
@@ -462,10 +473,10 @@ export default function Home() {
       const result = authView === 'signup'
         ? await db.auth.signUp({ email, password, options: { data: { display_name: name } } })
         : await db.auth.signInWithPassword({ email, password })
-      if (result.error) setNotice(result.error.message)
+      if (result.error) setNotice(errorText(result.error))
       else setNotice(authView === 'signup' ? 'Account created. Check your email if confirmation is turned on.' : 'Welcome back.')
     } catch (err: any) {
-      setNotice(err?.message || 'Could not reach the server — check your connection and try again.')
+      setNotice(errorText(err))
     } finally {
       setAuthBusy(false)
     }
@@ -476,11 +487,21 @@ export default function Home() {
     e.preventDefault()
     const email = String(new FormData(e.currentTarget).get('email') || '').trim()
     setAuthBusy(true)
+    const failed = "Couldn't send the reset email right now — check your connection and try again in a minute."
     try {
-      const { error } = await db.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin })
-      setNotice(error ? error.message : "If that email has an account, we've sent a password reset link.")
+      const send = () => db.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin })
+      let { error } = await send()
+      // One retry when the request got no response at all. If the first attempt actually reached
+      // Supabase and only the reply was lost, the retry hits Supabase's once-a-minute limit on
+      // reset emails — which means a link is already on its way, so treat that as sent.
+      if (error && isNetworkError(error)) {
+        await new Promise(r => setTimeout(r, 1500))
+        ;({ error } = await send())
+        if (error && (error.status === 429 || /after \d+ seconds/i.test(error.message))) error = null
+      }
+      setNotice(error ? errorText(error, failed) : "If that email has an account, we've sent a password reset link.")
     } catch (err: any) {
-      setNotice(err?.message || 'Could not reach the server — check your connection and try again.')
+      setNotice(errorText(err, failed))
     } finally {
       setAuthBusy(false)
     }
@@ -497,13 +518,13 @@ export default function Home() {
     setAuthBusy(true)
     try {
       const { error } = await db.auth.updateUser({ password })
-      if (error) { setNotice(error.message); return }
+      if (error) { setNotice(errorText(error)); return }
       recoveryFlowRef.current = false
       setNotice('Password updated.')
       setAuthView('signin')
       await checkUserState()
     } catch (err: any) {
-      setNotice(err?.message || 'Could not reach the server — check your connection and try again.')
+      setNotice(errorText(err))
     } finally {
       setAuthBusy(false)
     }
